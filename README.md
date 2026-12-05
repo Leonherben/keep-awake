@@ -1,88 +1,87 @@
-# Keep-Awake 保持常亮守护助手
+# Keep-Awake
 
 <p align="center">
-  <b>极简、超低资源消耗的跨平台屏幕常亮与休眠保护工具 (Linux & Windows)</b>
+  <b>Ultra-compact, native cross-platform sleep & display inhibitor (Linux · Windows · macOS)</b>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Language-Rust-orange.svg" alt="Rust" />
-  <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-blue.svg" alt="Platform" />
+  <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-blue.svg" alt="Platform" />
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License" />
-  <img src="https://img.shields.io/badge/RAM-%3C%207%20MB-brightgreen.svg" alt="Memory" />
 </p>
 
 ---
 
-## 🌟 核心特性
+## Features
 
-* ⚡ **极低资源占用**：采用纯 Rust 原生开发，无 Electron、无 Python 运行时依赖，常驻内存仅 **~7 MB**（相较于常规工具节省 90%+ 内存），CPU 占用稳定在 0.0%。
-* 🛡 **四重防休眠守护 (Linux)**：
-  * 会话层 (`org.gnome.SessionManager.Inhibit`)
-  * 屏保层 (`org.freedesktop.ScreenSaver.Inhibit`)
-  * 内核/电源层 (`org.freedesktop.login1.Manager.Inhibit` 保持阻塞文件描述符，阻止待机与合盖休眠)
-  * X11 屏保定时重置 (`xset s reset`)
-* 🪟 **原生内核级控制 (Windows)**：
-  * 通过 Win32 原生 `SetThreadExecutionState` 内核 API 直接控制电源策略，同时阻止待机、阻止显示器关闭并启用 AwayMode。
-* 🔄 **随退随恢复，绝对无损**：
-  * 具备完善的 RAII 与信号捕获保护（`Ctrl+C`、`SIGTERM` 或托盘退出），关闭时自动按序释放所有锁与 FD，系统原有的熄屏与休眠设定毫发无损立即生效。
-* 🖥 **系统托盘与原生提示**：
-  * **Linux**：原生遵循 StatusNotifierItem (KDE/Cinnamon/GNOME) 托盘规范；
-  * **Windows**：原生任务栏托盘图标与 Toast 气泡提醒；
-  * 左键点击快速查看守护时长，右键一键退出。
+* **Ultra-Compact & Zero Heavy Runtimes**: No Electron, no Python, no `tokio`, no `clap`, and zero external asset files. Icons are generated procedurally in ~1 KB of code.
+* **Native OS Sleep Locks with Guaranteed RAII Cleanup**:
+  * **Linux**: 4-layer D-Bus locking (`org.gnome.SessionManager`, `org.freedesktop.ScreenSaver`, `org.freedesktop.portal.Inhibit`, `org.freedesktop.login1`) with automatic pure-X11 fallback.
+  * **Windows**: Thread-pinned Win32 `SetThreadExecutionState` (with `ES_AWAYMODE_REQUIRED`) and a clean zero-console GUI subsystem.
+  * **macOS**: Native `IOKit` power assertions (`IOPMAssertionCreateWithName`) with an `AppKit` menu bar item.
+* **Polished Dual-State System Tray**:
+  * Distinct **Active** (sun) and **Paused** (moon) icons.
+  * Left-click to pause or resume instantly without quitting.
+  * Built-in duration presets (*Indefinite*, *30m*, *1h*, *2h*, *4h*) and *Keep Display On* toggle.
+  * Native notifications (D-Bus on Linux, Win32 tray notifications on Windows) — zero shell-outs to `powershell` or `notify-send`.
+* **Rich CLI & Local IPC**:
+  * Query status in plain text or JSON (`keep-awake status --json`) for Waybar, Polybar, and scripts.
+  * Control a running daemon (`toggle`, `pause`, `resume`, `set --for 1h`, `stop`) over a local Unix socket or Windows Named Pipe.
+  * Wrap any command (`keep-awake -- cargo build --release`) to stay awake only while it runs.
+  * Auto-detects English or Chinese UI from system locale (override with `KEEP_AWAKE_LANG=en` or `zh`).
 
 ---
 
-## 🚀 快速上手与使用
-
-### 1. 命令行参数
+## Usage
 
 ```bash
-# 启动常亮守护并常驻右下角托盘
+# Start with system tray icon (default: Display + System awake, indefinite)
 keep-awake
 
-# 查询当前是否处于常亮运行状态
-keep-awake --status
+# Stay awake for 1 hour 30 minutes, then auto-pause
+keep-awake --for 1h30m
 
-# 向后台运行中的常亮助手发送安全退出信号并恢复原有系统设置
-keep-awake --stop
+# Keep system awake while allowing the display to turn off
+keep-awake --system-only
+
+# Run headless without a tray icon
+keep-awake --no-tray
+
+# Control a running daemon
+keep-awake status
+keep-awake status --json
+keep-awake toggle
+keep-awake pause
+keep-awake resume
+keep-awake set --for 30m
+keep-awake stop
+
+# Stay awake only while a command runs (like caffeinate on every OS)
+keep-awake -- cargo build --release
 ```
 
-### 2. Linux 平台构建与安装
+---
 
-确保本地已安装 Rust (1.80+)：
+## Build from Source
+
+Requires Rust 1.88+ (`edition = "2024"`):
 
 ```bash
 git clone https://github.com/LeonHerben/keep-awake.git
 cd keep-awake
 cargo build --release
+```
 
-# 安装到个人执行路径
+Install locally on Linux/macOS:
+
+```bash
 cp target/release/keep-awake ~/.local/bin/
 ```
 
-### 3. Windows 平台
-
-直接在 [Releases](https://github.com/LeonHerben/keep-awake/releases) 页面下载预编译的 `keep-awake.exe` 单文件绿色程序，双击即可运行。
-
-如需从源码编译：
-
-```powershell
-cargo build --release
-```
+On Windows, double-click `keep-awake.exe` to launch silently in the system tray (no console window), or run CLI commands (`keep-awake status`, `keep-awake stop`) directly from PowerShell or CMD.
 
 ---
 
-## 📊 性能表现
+## License
 
-| 评估指标 | 传统 Python/Electron 工具 | Keep-Awake (Rust) |
-| :--- | :--- | :--- |
-| **内存占用 (RSS)** | 70 ~ 200 MB | **~7 MB** |
-| **冷启动耗时** | 300 ~ 1200 ms | **< 5 ms** |
-| **外部运行时依赖** | Python / Node.js / GTK | **单一独立可执行文件** |
-| **休眠锁可靠性** | 容易因异常退出残留 | **RAII + 内核自动解绑** |
-
----
-
-## 📄 许可证
-
-本项目采用 [MIT License](LICENSE) 开源协议。
+[MIT License](LICENSE)

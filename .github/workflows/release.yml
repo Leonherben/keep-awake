@@ -10,8 +10,22 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test --locked
+
   build:
     name: Build (${{ matrix.target }})
+    needs: test
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -21,10 +35,26 @@ jobs:
             target: x86_64-unknown-linux-gnu
             bin_name: keep-awake
             archive_name: keep-awake-linux-x86_64.tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin_name: keep-awake
+            archive_name: keep-awake-linux-aarch64.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin_name: keep-awake.exe
             archive_name: keep-awake-windows-x86_64.zip
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            bin_name: keep-awake.exe
+            archive_name: keep-awake-windows-aarch64.zip
+          - os: macos-15
+            target: aarch64-apple-darwin
+            bin_name: keep-awake
+            archive_name: keep-awake-macos-aarch64.tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            bin_name: keep-awake
+            archive_name: keep-awake-macos-x86_64.tar.gz
 
     steps:
       - name: Checkout repository
@@ -36,16 +66,15 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package Linux Binary
-        if: matrix.os == 'ubuntu-latest'
+      - name: Package Unix Binary
+        if: runner.os != 'Windows'
         run: |
-          strip target/${{ matrix.target }}/release/${{ matrix.bin_name }}
           tar -czf ${{ matrix.archive_name }} -C target/${{ matrix.target }}/release ${{ matrix.bin_name }}
 
       - name: Package Windows Binary
-        if: matrix.os == 'windows-latest'
+        if: runner.os == 'Windows'
         run: |
           Compress-Archive -Path "target\${{ matrix.target }}\release\${{ matrix.bin_name }}" -DestinationPath "${{ matrix.archive_name }}"
 

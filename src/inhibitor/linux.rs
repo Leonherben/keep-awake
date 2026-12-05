@@ -1,147 +1,255 @@
+use crate::i18n;
+use crate::inhibitor::SleepInhibitor;
+use crate::state::InhibitMode;
+use std::collections::HashMap;
 use std::os::fd::OwnedFd;
-use std::process::Command;
-use zbus::Connection;
+use std::process::{Command, Stdio};
+use zbus::blocking::Connection;
+use zbus::zvariant::{OwnedObjectPath, Value};
 
-pub struct InhibitorManager {
+pub struct LinuxInhibitor {
     session_conn: Option<Connection>,
     system_conn: Option<Connection>,
     session_cookie: Option<u32>,
     screensaver_cookie: Option<u32>,
+    portal_handle: Option<OwnedObjectPath>,
     systemd_fd: Option<OwnedFd>,
+    active_mode: Option<InhibitMode>,
+    x11_fallback_ok: Option<bool>,
 }
 
-impl InhibitorManager {
-    pub async fn new() -> Self {
-        let session_conn = Connection::session().await.ok();
-        let system_conn = Connection::system().await.ok();
-
-        let mut mgr = Self {
-            session_conn,
-            system_conn,
+impl LinuxInhibitor {
+    pub fn new() -> Self {
+        Self {
+            session_conn: Connection::session().ok(),
+            system_conn: Connection::system().ok(),
             session_cookie: None,
             screensaver_cookie: None,
+            portal_handle: None,
             systemd_fd: None,
-        };
-        mgr.inhibit().await;
-        mgr
+            active_mode: None,
+            x11_fallback_ok: None,
+        }
     }
 
-    pub async fn inhibit(&mut self) {
-        // 1. org.gnome.SessionManager (桌面会话层: 阻止休眠与空闲熄屏, 4 | 8 = 12)
+    fn inhibit(&mut self, mode: InhibitMode) {
+        let display_and_system = mode == InhibitMode::DisplayAndSystem;
+        let session_flags: u32 = if display_and_system { 12 } else { 4 }; // 4 = suspend, 8 = idle
+
         if let Some(ref conn) = self.session_conn {
-            if self.session_cookie.is_none() {
-                match conn
-                    .call_method(
-                        Some("org.gnome.SessionManager"),
-                        "/org/gnome/SessionManager",
-                        Some("org.gnome.SessionManager"),
-                        "Inhibit",
-                        &("keep-awake", 0u32, "用户开启保持常亮（阻止熄屏与休眠）", 12u32),
-                    )
-                    .await
-                {
-                    Ok(reply) => {
-                        self.session_cookie = reply.body().deserialize().ok();
-                    }
-                    Err(e) => eprintln!("SessionManager Inhibit 异常: {e}"),
-                }
+            // 1. GNOME / Cinnamon / MATE SessionManager
+            if self.session_cookie.is_none()
+                && let Ok(reply) = conn.call_method(
+                    Some("org.gnome.SessionManager"),
+                    "/org/gnome/SessionManager",
+                    Some("org.gnome.SessionManager"),
+                    "Inhibit",
+                    &("keep-awake", 0u32, "Keep-Awake active", session_flags),
+                )
+            {
+                self.session_cookie = reply.body().deserialize().ok();
             }
 
-            // 2. org.freedesktop.ScreenSaver (X11/桌面屏保与黑屏层)
-            if self.screensaver_cookie.is_none() {
-                match conn
-                    .call_method(
-                        Some("org.freedesktop.ScreenSaver"),
-                        "/org/freedesktop/ScreenSaver",
-                        Some("org.freedesktop.ScreenSaver"),
-                        "Inhibit",
-                        &("keep-awake", "用户开启保持常亮（阻止屏幕保护与黑屏）"),
-                    )
-                    .await
-                {
-                    Ok(reply) => {
-                        self.screensaver_cookie = reply.body().deserialize().ok();
-                    }
-                    Err(e) => eprintln!("ScreenSaver Inhibit 异常: {e}"),
-                }
+            // 2. Freedesktop ScreenSaver (display mode only)
+            if display_and_system
+                && self.screensaver_cookie.is_none()
+                && let Ok(reply) = conn.call_method(
+                    Some("org.freedesktop.ScreenSaver"),
+                    "/org/freedesktop/ScreenSaver",
+                    Some("org.freedesktop.ScreenSaver"),
+                    "Inhibit",
+                    &("keep-awake", "Keep-Awake active"),
+                )
+            {
+                self.screensaver_cookie = reply.body().deserialize().ok();
             }
-        }
 
-        // 3. org.freedesktop.login1 (systemd 内核与电源管理器层: 阻止休眠与合盖挂起)
-        if let Some(ref conn) = self.system_conn {
-            if self.systemd_fd.is_none() {
-                match conn
-                    .call_method(
-                        Some("org.freedesktop.login1"),
-                        "/org/freedesktop/login1",
-                        Some("org.freedesktop.login1.Manager"),
-                        "Inhibit",
-                        &(
-                            "sleep:idle:handle-lid-switch",
-                            "KeepAwake",
-                            "用户开启常亮模式，保持后台任务不间断运行",
-                            "block",
-                        ),
-                    )
-                    .await
-                {
-                    Ok(reply) => {
-                        let owned_fd: Option<zbus::zvariant::OwnedFd> =
-                            reply.body().deserialize().ok();
-                        if let Some(fd) = owned_fd {
-                            self.systemd_fd = Some(fd.into());
-                        }
-                    }
-                    Err(e) => eprintln!("systemd login1 Inhibit 异常: {e}"),
+            // 3. XDG Desktop Portal (Wayland / KDE / wlroots / sandboxed desktops)
+            if self.portal_handle.is_none() {
+                let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+                opts.insert("reason", Value::from("Keep-Awake active"));
+                if let Ok(reply) = conn.call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    "/org/freedesktop/portal/desktop",
+                    Some("org.freedesktop.portal.Inhibit"),
+                    "Inhibit",
+                    &("", session_flags, opts),
+                ) {
+                    self.portal_handle = reply.body().deserialize().ok();
                 }
             }
         }
 
-        // 4. 重置一次 X11 计时器
-        Self::reset_idle();
+        // 4. systemd-logind kernel/power inhibitor (blocks sleep & lid close via held FD)
+        if let Some(ref conn) = self.system_conn
+            && self.systemd_fd.is_none()
+        {
+            let what = if display_and_system {
+                "sleep:idle:handle-lid-switch"
+            } else {
+                "sleep:handle-lid-switch"
+            };
+            if let Ok(reply) = conn.call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some("org.freedesktop.login1.Manager"),
+                "Inhibit",
+                &(what, "KeepAwake", "Keep-Awake active", "block"),
+            ) && let Ok(fd) = reply.body().deserialize::<zbus::zvariant::OwnedFd>()
+            {
+                self.systemd_fd = Some(fd.into());
+            }
+        }
+
+        self.active_mode = Some(mode);
+        self.tick_idle();
     }
 
-    pub async fn uninhibit(&mut self) {
+    fn uninhibit(&mut self) {
         if let Some(ref conn) = self.session_conn {
             if let Some(cookie) = self.session_cookie.take() {
-                let _ = conn
-                    .call_method(
-                        Some("org.gnome.SessionManager"),
-                        "/org/gnome/SessionManager",
-                        Some("org.gnome.SessionManager"),
-                        "Uninhibit",
-                        &(cookie,),
-                    )
-                    .await;
+                let _ = conn.call_method(
+                    Some("org.gnome.SessionManager"),
+                    "/org/gnome/SessionManager",
+                    Some("org.gnome.SessionManager"),
+                    "Uninhibit",
+                    &(cookie,),
+                );
             }
 
             if let Some(cookie) = self.screensaver_cookie.take() {
-                let _ = conn
-                    .call_method(
-                        Some("org.freedesktop.ScreenSaver"),
-                        "/org/freedesktop/ScreenSaver",
-                        Some("org.freedesktop.ScreenSaver"),
-                        "UnInhibit",
-                        &(cookie,),
-                    )
-                    .await;
+                let _ = conn.call_method(
+                    Some("org.freedesktop.ScreenSaver"),
+                    "/org/freedesktop/ScreenSaver",
+                    Some("org.freedesktop.ScreenSaver"),
+                    "UnInhibit",
+                    &(cookie,),
+                );
+            }
+
+            if let Some(handle) = self.portal_handle.take() {
+                let _ = conn.call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    handle.as_ref(),
+                    Some("org.freedesktop.portal.Request"),
+                    "Close",
+                    &(),
+                );
             }
         }
 
         self.systemd_fd = None;
+        self.active_mode = None;
     }
 
-    pub fn is_inhibited(&self) -> bool {
+    fn has_desktop_display_lock(&self) -> bool {
         self.session_cookie.is_some()
             || self.screensaver_cookie.is_some()
-            || self.systemd_fd.is_some()
+            || self.portal_handle.is_some()
+    }
+}
+
+impl SleepInhibitor for LinuxInhibitor {
+    fn apply(&mut self, active: bool, mode: InhibitMode) {
+        if !active {
+            if self.active_mode.is_some() {
+                self.uninhibit();
+            }
+            return;
+        }
+        if self.active_mode == Some(mode) {
+            return;
+        }
+        if self.active_mode.is_some() {
+            self.uninhibit();
+        }
+        self.inhibit(mode);
     }
 
-    pub fn reset_idle() {
-        let _ = Command::new("xset")
+    fn is_active(&self) -> bool {
+        self.session_cookie.is_some()
+            || self.screensaver_cookie.is_some()
+            || self.portal_handle.is_some()
+            || self.systemd_fd.is_some()
+            || (self.active_mode.is_some() && self.x11_fallback_ok == Some(true))
+    }
+
+    fn backend_summary(&self) -> String {
+        let mut parts = Vec::with_capacity(4);
+        if self.session_cookie.is_some() {
+            parts.push("session");
+        }
+        if self.screensaver_cookie.is_some() {
+            parts.push("screensaver");
+        }
+        if self.portal_handle.is_some() {
+            parts.push("portal");
+        }
+        if self.systemd_fd.is_some() {
+            parts.push("logind");
+        }
+        if parts.is_empty() && self.x11_fallback_ok == Some(true) {
+            parts.push("xset");
+        }
+        parts.join("+")
+    }
+
+    /// Only invokes `xset s reset` on pure X11 sessions where no D-Bus display inhibitor succeeded.
+    fn tick_idle(&mut self) {
+        if self.active_mode != Some(InhibitMode::DisplayAndSystem) {
+            return;
+        }
+        if self.has_desktop_display_lock() {
+            return;
+        }
+
+        let is_pure_x11 =
+            std::env::var_os("DISPLAY").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_none();
+        if !is_pure_x11 {
+            return;
+        }
+        if self.x11_fallback_ok == Some(false) {
+            return;
+        }
+
+        let ok = Command::new("xset")
             .args(["s", "reset"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        self.x11_fallback_ok = Some(ok);
+    }
+
+    /// Sends a native desktop notification directly over our existing D-Bus session connection.
+    fn notify(&self, summary: &str, body: &str) {
+        let Some(ref conn) = self.session_conn else {
+            return;
+        };
+        let actions: Vec<&str> = Vec::new();
+        let hints: HashMap<&str, Value<'_>> = HashMap::new();
+        let _ = conn.call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(
+                i18n::tr().app_name,
+                0u32,
+                "display-brightness-symbolic",
+                summary,
+                body,
+                actions,
+                hints,
+                4000i32,
+            ),
+        );
+    }
+}
+
+impl Drop for LinuxInhibitor {
+    fn drop(&mut self) {
+        self.uninhibit();
     }
 }

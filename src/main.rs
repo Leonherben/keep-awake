@@ -1,270 +1,436 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod cli;
+mod dialog;
+mod i18n;
+mod icon;
 mod inhibitor;
+mod ipc;
+mod state;
 mod tray;
 
-use clap::Parser;
-use inhibitor::InhibitorManager;
-use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
-use std::time::Instant;
-use tokio::sync::mpsc;
-use tokio::time::{interval, Duration};
-use tray::{send_notification, spawn_tray};
+use cli::{Action, DaemonOptions};
+use inhibitor::{PlatformInhibitor, SleepInhibitor};
+use ipc::{IpcRequest, IpcResponse, StartError};
+use state::{AppState, InhibitMode, StatusSnapshot};
+use std::process::{Command, ExitCode};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+use tray::{TrayCommand, TrayHandle};
 
-#[derive(Parser, Debug)]
-#[command(name = "keep-awake", about = "跨平台屏幕常亮与休眠保护守护助手 (Linux & Windows)")]
-struct Args {
-    /// 启动并保留在托盘
-    #[arg(long, default_value_t = true)]
-    tray: bool,
-
-    /// 停止常亮并退出已在运行的实例
-    #[arg(long)]
-    stop: bool,
-
-    /// 查询当前运行状态
-    #[arg(long)]
-    status: bool,
+enum DaemonEvent {
+    Tray(TrayCommand),
+    Ipc(IpcRequest, Sender<IpcResponse>),
+    Quit,
 }
 
-fn get_pid_file_path() -> PathBuf {
-    #[cfg(unix)]
-    {
-        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            PathBuf::from(runtime_dir).join("keep-awake.pid")
-        } else {
-            std::env::temp_dir().join(format!("keep-awake-{}.pid", whoami_user()))
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
-            let dir = PathBuf::from(local_appdata).join("keep-awake");
-            let _ = fs::create_dir_all(&dir);
-            dir.join("keep-awake.pid")
-        } else {
-            std::env::temp_dir().join("keep-awake.pid")
-        }
-    }
-}
-
-#[cfg(unix)]
-fn whoami_user() -> String {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "user".into())
-}
-
-fn is_pid_running(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-    #[cfg(windows)]
-    {
-        Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {}", pid)])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
-            .unwrap_or(false)
-    }
-}
-
-fn stop_existing_instance() -> bool {
-    let pid_file = get_pid_file_path();
-    if let Ok(content) = fs::read_to_string(&pid_file) {
-        if let Ok(pid) = content.trim().parse::<u32>() {
-            if is_pid_running(pid) {
-                #[cfg(unix)]
-                let _ = Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .status();
-
-                #[cfg(windows)]
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/F"])
-                    .status();
-
-                println!("已向运行中的常亮助手 (PID: {}) 发送退出信号。", pid);
-                return true;
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        let pgrep = Command::new("pgrep").args(["-x", "keep-awake"]).output();
-        if let Ok(out) = pgrep {
-            let current_pid = std::process::id();
-            let pids: Vec<String> = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(|s| s.trim().to_string())
-                .filter(|p| !p.is_empty() && p != &current_pid.to_string())
-                .collect();
-
-            if !pids.is_empty() {
-                for p in &pids {
-                    let _ = Command::new("kill").args(["-TERM", p]).status();
-                }
-                println!("已终止运行中的常亮进程 (PID: {})。", pids.join(", "));
-                return true;
-            }
-        }
-    }
-
-    println!("未发现正在运行的常亮守护实例。");
-    false
-}
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
-
-    if args.stop {
-        stop_existing_instance();
-        return Ok(());
-    }
-
-    if args.status {
-        let pid_file = get_pid_file_path();
-        if let Ok(content) = fs::read_to_string(&pid_file) {
-            if let Ok(pid) = content.trim().parse::<u32>() {
-                if is_pid_running(pid) {
-                    println!("🟢 keep-awake 常亮守护正在运行中 (PID: {})", pid);
-                    return Ok(());
-                }
-            }
-        }
-        println!("⚪ keep-awake 当前未运行。");
-        return Ok(());
-    }
-
-    // 单例检查
-    let pid_file = get_pid_file_path();
-    if let Ok(content) = fs::read_to_string(&pid_file) {
-        if let Ok(pid) = content.trim().parse::<u32>() {
-            if is_pid_running(pid) {
-                println!(
-                    "常亮助手已在运行中 (PID: {})。如需退出请执行 keep-awake --stop",
-                    pid
-                );
-                return Ok(());
-            }
-        }
-    }
-
-    // 记录当前 PID
-    let current_pid = std::process::id();
-    let _ = fs::write(&pid_file, current_pid.to_string());
-
-    println!("🚀 保持常亮守护助手启动中 [PID: {}]...", current_pid);
-
-    // 1. 初始化并激活底层系统防休眠抑制锁
-    let mut inhibitor = InhibitorManager::new().await;
-    if inhibitor.is_inhibited() {
-        println!("✅ 系统休眠与熄屏抑制锁已激活。");
-    } else {
-        eprintln!("⚠️ 提示: 正在运行于后台常亮模式。");
-    }
-
-    // 发送启动提示通知
-    send_notification(
-        "保持常亮已激活",
-        "屏幕将保持唤醒，阻止休眠；退出后立即恢复原样。",
-        "display-brightness-symbolic",
-    );
-
-    // 2. 启动系统托盘
-    let (quit_tx, mut quit_rx) = mpsc::unbounded_channel();
-    let start_time = Instant::now();
-
-    let tray_handle = match spawn_tray(start_time, quit_tx).await {
-        Ok(handle) => {
-            println!("✅ 系统托盘指示器创建成功。");
-            Some(handle)
-        }
-        Err(e) => {
-            eprintln!("⚠️ 托盘创建警告: {} (仍将在后台保持常亮)", e);
-            None
+fn main() -> ExitCode {
+    let action = match cli::parse_env() {
+        Ok(a) => a,
+        Err(err) => {
+            attach_parent_console_if_windows();
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
         }
     };
 
-    // 3. 监听退出信号
-    #[cfg(unix)]
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    if cli::needs_console(&action) {
+        attach_parent_console_if_windows();
+    }
 
-    // 定时器循环
-    let mut idle_ticker = interval(Duration::from_secs(60));
-    let mut tray_ticker = interval(Duration::from_secs(5));
+    match action {
+        Action::Help => {
+            print!("{}", cli::help_text());
+            ExitCode::SUCCESS
+        }
+        Action::Version => {
+            println!("keep-awake {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Action::Status { json } => handle_status(json),
+        Action::Stop => handle_remote(IpcRequest::Stop, true),
+        Action::Toggle => handle_remote(IpcRequest::Toggle, false),
+        Action::Pause => handle_remote(IpcRequest::Pause, false),
+        Action::Resume => handle_remote(IpcRequest::Resume, false),
+        Action::SetDuration(dur) => handle_remote(IpcRequest::SetDuration(dur), false),
+        Action::SetMode(mode) => handle_remote(IpcRequest::SetMode(mode), false),
+        Action::RunCommand {
+            mode,
+            program,
+            args,
+        } => run_wrapped_command(mode, &program, &args),
+        Action::RunDaemon(opts) => run_daemon(opts),
+    }
+}
 
-    println!("✨ 保持常亮运行中，可通过右下角托盘图标查看状态或退出。");
+fn handle_status(json: bool) -> ExitCode {
+    let snap = match ipc::send_request(&IpcRequest::Status) {
+        Ok(IpcResponse::Ok(s)) => s,
+        _ => StatusSnapshot::stopped(),
+    };
+    if json {
+        println!("{}", snap.to_json());
+    } else {
+        println!("{}", snap.to_human());
+    }
+    if snap.running {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn handle_remote(req: IpcRequest, is_stop: bool) -> ExitCode {
+    let s = i18n::tr();
+    match ipc::send_request(&req) {
+        Ok(IpcResponse::Ok(snap)) => {
+            if is_stop {
+                println!("{}", s.stopped_ok);
+            } else {
+                println!("{}", snap.to_human());
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(IpcResponse::Err(msg)) => {
+            eprintln!("error: {msg}");
+            ExitCode::from(1)
+        }
+        Err(_) => {
+            println!("○ {}", s.not_running);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_wrapped_command(mode: InhibitMode, program: &str, args: &[String]) -> ExitCode {
+    let mut inhibitor = PlatformInhibitor::new();
+    inhibitor.apply(true, mode);
+
+    let status = Command::new(program).args(args).status();
+    drop(inhibitor);
+
+    match status {
+        Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
+        Err(err) => {
+            eprintln!("error: failed to launch `{program}`: {err}");
+            ExitCode::from(127)
+        }
+    }
+}
+
+fn run_daemon(opts: DaemonOptions) -> ExitCode {
+    let (event_tx, event_rx) = mpsc::channel::<DaemonEvent>();
+
+    let ipc_tx = event_tx.clone();
+    let _ipc_guard = match ipc::start_server(move |req| {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if ipc_tx.send(DaemonEvent::Ipc(req, reply_tx)).is_err() {
+            return IpcResponse::Err("daemon shutting down".into());
+        }
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| IpcResponse::Err("daemon timeout".into()))
+    }) {
+        Ok(guard) => guard,
+        Err(StartError::AlreadyRunning) => {
+            attach_parent_console_if_windows();
+            println!("{}", i18n::tr().already_running);
+            return ExitCode::SUCCESS;
+        }
+        Err(StartError::Io(msg)) => {
+            attach_parent_console_if_windows();
+            eprintln!("error: IPC initialization failed: {msg}");
+            return ExitCode::from(1);
+        }
+    };
+
+    install_shutdown_signals(event_tx.clone());
+
+    #[cfg(target_os = "macos")]
+    {
+        if opts.tray {
+            let now = Instant::now();
+            let initial_state = AppState::new(true, opts.mode, opts.duration, now);
+            let initial_view = initial_state.tray_view(now);
+            let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
+            forward_tray_commands(tray_rx, event_tx.clone());
+
+            tray::run_with_tray(initial_view, tray_tx, move |tray_handle| {
+                std::thread::spawn(move || {
+                    let terminate_handle = tray_handle;
+                    let tray_opt = Some(terminate_handle);
+                    run_controller_loop(opts, event_rx, tray_opt, true);
+                });
+            });
+            return ExitCode::SUCCESS;
+        }
+        run_controller_loop(opts, event_rx, None, false);
+        return ExitCode::SUCCESS;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let tray_handle = if opts.tray {
+            let now = Instant::now();
+            let initial_view = AppState::new(true, opts.mode, opts.duration, now).tray_view(now);
+            let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
+            forward_tray_commands(tray_rx, event_tx.clone());
+            match tray::spawn_tray(initial_view, tray_tx) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    eprintln!("warning: tray unavailable ({e}); running headless");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        run_controller_loop(opts, event_rx, tray_handle, false);
+        ExitCode::SUCCESS
+    }
+}
+
+fn forward_tray_commands(tray_rx: Receiver<TrayCommand>, event_tx: Sender<DaemonEvent>) {
+    let _ = std::thread::Builder::new()
+        .name("tray-bridge".into())
+        .spawn(move || {
+            while let Ok(cmd) = tray_rx.recv() {
+                if event_tx.send(DaemonEvent::Tray(cmd)).is_err() {
+                    break;
+                }
+            }
+        });
+}
+
+fn run_controller_loop(
+    opts: DaemonOptions,
+    event_rx: Receiver<DaemonEvent>,
+    tray: Option<TrayHandle>,
+    #[allow(unused_variables)] terminate_macos_app: bool,
+) {
+    let pid = std::process::id();
+    let now = Instant::now();
+    let mut state = AppState::new(true, opts.mode, opts.duration, now);
+    let mut inhibitor = PlatformInhibitor::new();
+    inhibitor.apply(state.active, state.mode);
+    if state.active && !inhibitor.is_active() {
+        eprintln!("warning: no native sleep inhibitor backend responded");
+    }
+
+    if let Some(ref t) = tray {
+        t.update(state.tray_view(now));
+    }
+
+    let s = i18n::tr();
+    if opts.notify {
+        send_notification(&inhibitor, tray.as_ref(), s.notif_started_title, s.notif_started_body);
+    }
 
     loop {
-        #[cfg(unix)]
-        {
-            tokio::select! {
-                _ = quit_rx.recv() => {
-                    println!("收到来自托盘菜单的退出请求。");
-                    break;
+        let now = Instant::now();
+
+        if state.check_expiry(now) {
+            inhibitor.apply(false, state.mode);
+            if let Some(ref t) = tray {
+                t.update(state.tray_view(now));
+            }
+            send_notification(
+                &inhibitor,
+                tray.as_ref(),
+                s.notif_expired_title,
+                s.notif_expired_body,
+            );
+        }
+
+        let wait = next_wake_interval(&state, now);
+        let received = match wait {
+            Some(dur) => match event_rx.recv_timeout(dur) {
+                Ok(ev) => Some(ev),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match event_rx.recv() {
+                Ok(ev) => Some(ev),
+                Err(_) => break,
+            },
+        };
+
+        let now = Instant::now();
+        let Some(event) = received else {
+            // Periodic minute wakeup: refresh elapsed/remaining display & X11 fallback if needed.
+            if state.active {
+                inhibitor.tick_idle();
+                if let Some(ref t) = tray {
+                    t.update(state.tray_view(now));
                 }
-                _ = tokio::signal::ctrl_c() => {
-                    println!("收到 Ctrl+C (SIGINT) 中断信号。");
-                    break;
-                }
-                _ = sigterm.recv() => {
-                    println!("收到 SIGTERM 终止信号。");
-                    break;
-                }
-                _ = idle_ticker.tick() => {
-                    InhibitorManager::reset_idle();
-                }
-                _ = tray_ticker.tick() => {
-                    if let Some(ref handle) = tray_handle {
-                        handle.update().await;
+            }
+            continue;
+        };
+
+        match event {
+            DaemonEvent::Quit | DaemonEvent::Tray(TrayCommand::Quit) => break,
+            DaemonEvent::Tray(cmd) => {
+                let changed = match cmd {
+                    TrayCommand::Toggle => state.toggle(now),
+                    TrayCommand::SetDuration(dur) => state.set_duration(dur, now),
+                    TrayCommand::SetMode(mode) => state.set_mode(mode),
+                    TrayCommand::Quit => unreachable!(),
+                };
+                if changed {
+                    inhibitor.apply(state.active, state.mode);
+                    if let Some(ref t) = tray {
+                        t.update(state.tray_view(now));
                     }
                 }
             }
-        }
-        #[cfg(not(unix))]
-        {
-            tokio::select! {
-                _ = quit_rx.recv() => {
-                    println!("收到来自托盘菜单的退出请求。");
-                    break;
+            DaemonEvent::Ipc(req, reply_tx) => {
+                let mut should_quit = false;
+                let mut changed = false;
+                match req {
+                    IpcRequest::Status => {}
+                    IpcRequest::Toggle => changed = state.toggle(now),
+                    IpcRequest::Pause => changed = state.set_active(false, now),
+                    IpcRequest::Resume => changed = state.set_active(true, now),
+                    IpcRequest::SetDuration(dur) => changed = state.set_duration(dur, now),
+                    IpcRequest::SetMode(mode) => changed = state.set_mode(mode),
+                    IpcRequest::Stop => should_quit = true,
                 }
-                _ = tokio::signal::ctrl_c() => {
-                    println!("收到 Ctrl+C 中断信号。");
-                    break;
-                }
-                _ = idle_ticker.tick() => {
-                    InhibitorManager::reset_idle();
-                }
-                _ = tray_ticker.tick() => {
-                    if let Some(ref handle) = tray_handle {
-                        handle.update().await;
+                if changed {
+                    inhibitor.apply(state.active, state.mode);
+                    if let Some(ref t) = tray {
+                        t.update(state.tray_view(now));
                     }
+                }
+                let snap = state.snapshot(now, pid, &inhibitor.backend_summary());
+                let _ = reply_tx.send(IpcResponse::Ok(snap));
+                if should_quit {
+                    break;
                 }
             }
         }
     }
 
-    // 4. 清理并退出
-    println!("正在释放系统抑制锁并恢复原有设置...");
-    inhibitor.uninhibit().await;
-    let _ = fs::remove_file(&pid_file);
+    inhibitor.apply(false, state.mode);
+    if opts.notify {
+        send_notification(&inhibitor, tray.as_ref(), s.notif_stopped_title, s.notif_stopped_body);
+    }
 
-    send_notification(
-        "已恢复系统默认设置",
-        "常亮模式已结束，屏幕熄屏与休眠保护已重新生效。",
-        "preferences-system-power",
-    );
+    #[cfg(target_os = "macos")]
+    if terminate_macos_app
+        && let Some(ref t) = tray
+    {
+        t.terminate_app();
+    }
+}
 
-    println!("👋 已退出，系统设置已完全恢复。");
-    Ok(())
+fn next_wake_interval(state: &AppState, now: Instant) -> Option<Duration> {
+    if !state.active {
+        return None; // Zero CPU wakeups while paused!
+    }
+    let minute = Duration::from_secs(60);
+    match state.remaining(now) {
+        Some(rem) if rem < minute => Some(rem.max(Duration::from_millis(200))),
+        _ => Some(minute),
+    }
+}
+
+fn send_notification(
+    inhibitor: &PlatformInhibitor,
+    tray: Option<&TrayHandle>,
+    title: &str,
+    body: &str,
+) {
+    inhibitor.notify(title, body);
+    if let Some(t) = tray {
+        t.notify(title, body);
+    }
+}
+
+#[cfg(windows)]
+fn attach_parent_console_if_windows() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console_if_windows() {}
+
+#[cfg(unix)]
+fn install_shutdown_signals(tx: Sender<DaemonEvent>) {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C" fn handle_signal(_sig: libc::c_int) {
+        let fd = SIGNAL_WRITE_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let byte: u8 = 1;
+            unsafe {
+                libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
+            }
+        }
+    }
+
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return;
+    }
+    let (read_fd, write_fd) = (fds[0], fds[1]);
+    SIGNAL_WRITE_FD.store(write_fd, Ordering::SeqCst);
+
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("signal-watcher".into())
+        .spawn(move || {
+            let mut buf = [0u8; 1];
+            loop {
+                let n = unsafe {
+                    libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, 1)
+                };
+                if n > 0 {
+                    let _ = tx.send(DaemonEvent::Quit);
+                    break;
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+        });
+}
+
+#[cfg(windows)]
+fn install_shutdown_signals(tx: Sender<DaemonEvent>) {
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+    static CTRL_TX: OnceLock<Mutex<Sender<DaemonEvent>>> = OnceLock::new();
+    let _ = CTRL_TX.set(Mutex::new(tx));
+
+    unsafe extern "system" fn handler(_ctrl_type: u32) -> i32 {
+        if let Some(lock) = CTRL_TX.get()
+            && let Ok(sender) = lock.lock()
+        {
+            let _ = sender.send(DaemonEvent::Quit);
+        }
+        1
+    }
+
+    unsafe {
+        SetConsoleCtrlHandler(Some(handler), 1);
+    }
 }

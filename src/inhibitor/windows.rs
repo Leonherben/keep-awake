@@ -1,64 +1,86 @@
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn SetThreadExecutionState(es_flags: u32) -> u32;
+use crate::inhibitor::SleepInhibitor;
+use crate::state::InhibitMode;
+use std::thread::ThreadId;
+use windows_sys::Win32::System::Power::{
+    ES_AWAYMODE_REQUIRED, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    SetThreadExecutionState,
+};
+
+/// Win32 sleep inhibitor pinned to the thread that constructs it.
+///
+/// `SetThreadExecutionState` is thread-local in Windows, so all `apply()` and `Drop`
+/// calls MUST run on the same OS thread.
+pub struct WindowsInhibitor {
+    owner_thread: ThreadId,
+    active_mode: Option<InhibitMode>,
 }
 
-// Win32 API 常量定义
-const ES_CONTINUOUS: u32 = 0x8000_0000;
-const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
-const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
-const ES_AWAYMODE_REQUIRED: u32 = 0x0000_0040;
-
-pub struct InhibitorManager {
-    is_active: bool,
-}
-
-impl InhibitorManager {
-    pub async fn new() -> Self {
-        let mut mgr = Self { is_active: false };
-        mgr.inhibit().await;
-        mgr
-    }
-
-    pub async fn inhibit(&mut self) {
-        unsafe {
-            // 阻止系统待机、阻止屏幕变暗关闭，并开启 AwayMode
-            let prev = SetThreadExecutionState(
-                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_AWAYMODE_REQUIRED,
-            );
-            self.is_active = prev != 0;
+impl WindowsInhibitor {
+    pub fn new() -> Self {
+        Self {
+            owner_thread: std::thread::current().id(),
+            active_mode: None,
         }
     }
 
-    pub async fn uninhibit(&mut self) {
-        if self.is_active {
+    fn clear(&mut self) {
+        debug_assert_eq!(
+            self.owner_thread,
+            std::thread::current().id(),
+            "WindowsInhibitor must be cleared on its owner thread"
+        );
+        if self.active_mode.is_some() {
             unsafe {
-                // 清除标志，系统恢复原有的休眠与熄屏计划
                 SetThreadExecutionState(ES_CONTINUOUS);
             }
-            self.is_active = false;
-        }
-    }
-
-    pub fn is_inhibited(&self) -> bool {
-        self.is_active
-    }
-
-    pub fn reset_idle() {
-        unsafe {
-            SetThreadExecutionState(
-                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
-            );
+            self.active_mode = None;
         }
     }
 }
 
-impl Drop for InhibitorManager {
+impl SleepInhibitor for WindowsInhibitor {
+    fn apply(&mut self, active: bool, mode: InhibitMode) {
+        debug_assert_eq!(
+            self.owner_thread,
+            std::thread::current().id(),
+            "WindowsInhibitor::apply must run on its owner thread"
+        );
+        if !active {
+            self.clear();
+            return;
+        }
+        if self.active_mode == Some(mode) {
+            return;
+        }
+
+        let flags = match mode {
+            InhibitMode::DisplayAndSystem => {
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_AWAYMODE_REQUIRED
+            }
+            InhibitMode::SystemOnly => ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED,
+        };
+
+        let prev = unsafe { SetThreadExecutionState(flags) };
+        if prev != 0 {
+            self.active_mode = Some(mode);
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active_mode.is_some()
+    }
+
+    fn backend_summary(&self) -> String {
+        if self.active_mode.is_some() {
+            "win32".into()
+        } else {
+            String::new()
+        }
+    }
+}
+
+impl Drop for WindowsInhibitor {
     fn drop(&mut self) {
-        if self.is_active {
-            unsafe {
-                SetThreadExecutionState(ES_CONTINUOUS);
-            }
-        }
+        self.clear();
     }
 }
