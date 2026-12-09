@@ -6,6 +6,7 @@ mod i18n;
 mod icon;
 mod inhibitor;
 mod ipc;
+mod power;
 mod state;
 mod tray;
 
@@ -54,6 +55,8 @@ fn main() -> ExitCode {
         Action::Resume => handle_remote(IpcRequest::Resume, false),
         Action::SetDuration(dur) => handle_remote(IpcRequest::SetDuration(dur), false),
         Action::SetMode(mode) => handle_remote(IpcRequest::SetMode(mode), false),
+        Action::DisplayOff => handle_power_cli(IpcRequest::DisplayOff),
+        Action::Sleep => handle_power_cli(IpcRequest::Sleep),
         Action::RunCommand {
             mode,
             program,
@@ -99,6 +102,28 @@ fn handle_remote(req: IpcRequest, is_stop: bool) -> ExitCode {
             println!("○ {}", s.not_running);
             ExitCode::from(1)
         }
+    }
+}
+
+fn handle_power_cli(req: IpcRequest) -> ExitCode {
+    if let Ok(IpcResponse::Ok(_)) = ipc::send_request(&req) {
+        return ExitCode::SUCCESS;
+    }
+    // No daemon running: execute the OS power action directly.
+    match req {
+        IpcRequest::DisplayOff => {
+            std::thread::sleep(Duration::from_millis(200));
+            power::turn_display_off_now();
+            ExitCode::SUCCESS
+        }
+        IpcRequest::Sleep => match power::sleep_computer_now() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::from(1)
+            }
+        },
+        _ => ExitCode::from(1),
     }
 }
 
@@ -270,23 +295,35 @@ fn run_controller_loop(
 
         match event {
             DaemonEvent::Quit | DaemonEvent::Tray(TrayCommand::Quit) => break,
-            DaemonEvent::Tray(cmd) => {
-                let changed = match cmd {
-                    TrayCommand::Toggle => state.toggle(now),
-                    TrayCommand::SetDuration(dur) => state.set_duration(dur, now),
-                    TrayCommand::SetMode(mode) => state.set_mode(mode),
-                    TrayCommand::Quit => unreachable!(),
-                };
-                if changed {
-                    inhibitor.apply(state.active, state.mode);
-                    if let Some(ref t) = tray {
-                        t.update(state.tray_view(now));
+            DaemonEvent::Tray(cmd) => match cmd {
+                TrayCommand::DisplayOff => {
+                    trigger_display_off(&mut state, &mut inhibitor, tray.as_ref(), now);
+                }
+                TrayCommand::Sleep => {
+                    trigger_sleep(&mut state, &mut inhibitor, tray.as_ref(), now);
+                }
+                other => {
+                    let changed = match other {
+                        TrayCommand::Toggle => state.toggle(now),
+                        TrayCommand::SetDuration(dur) => state.set_duration(dur, now),
+                        TrayCommand::SetMode(mode) => state.set_mode(mode),
+                        TrayCommand::DisplayOff | TrayCommand::Sleep | TrayCommand::Quit => {
+                            unreachable!()
+                        }
+                    };
+                    if changed {
+                        inhibitor.apply(state.active, state.mode);
+                        if let Some(ref t) = tray {
+                            t.update(state.tray_view(now));
+                        }
                     }
                 }
-            }
+            },
             DaemonEvent::Ipc(req, reply_tx) => {
                 let mut should_quit = false;
                 let mut changed = false;
+                let mut do_display_off = false;
+                let mut do_sleep = false;
                 match req {
                     IpcRequest::Status => {}
                     IpcRequest::Toggle => changed = state.toggle(now),
@@ -294,9 +331,15 @@ fn run_controller_loop(
                     IpcRequest::Resume => changed = state.set_active(true, now),
                     IpcRequest::SetDuration(dur) => changed = state.set_duration(dur, now),
                     IpcRequest::SetMode(mode) => changed = state.set_mode(mode),
+                    IpcRequest::DisplayOff => do_display_off = true,
+                    IpcRequest::Sleep => do_sleep = true,
                     IpcRequest::Stop => should_quit = true,
                 }
-                if changed {
+                if do_display_off {
+                    trigger_display_off(&mut state, &mut inhibitor, tray.as_ref(), now);
+                } else if do_sleep {
+                    trigger_sleep(&mut state, &mut inhibitor, tray.as_ref(), now);
+                } else if changed {
                     inhibitor.apply(state.active, state.mode);
                     if let Some(ref t) = tray {
                         t.update(state.tray_view(now));
@@ -322,6 +365,39 @@ fn run_controller_loop(
     {
         t.terminate_app();
     }
+}
+
+fn trigger_display_off(
+    state: &mut AppState,
+    inhibitor: &mut PlatformInhibitor,
+    tray: Option<&TrayHandle>,
+    now: Instant,
+) {
+    // Keep the computer awake if active, but release display-wake locks so the screen stays off.
+    if state.active && state.mode == InhibitMode::DisplayAndSystem {
+        state.set_mode(InhibitMode::SystemOnly);
+        inhibitor.apply(true, InhibitMode::SystemOnly);
+        if let Some(t) = tray {
+            t.update(state.tray_view(now));
+        }
+    }
+    power::turn_display_off_async(Duration::from_millis(400));
+}
+
+fn trigger_sleep(
+    state: &mut AppState,
+    inhibitor: &mut PlatformInhibitor,
+    tray: Option<&TrayHandle>,
+    now: Instant,
+) {
+    // Pause and release all sleep locks first so the OS accepts the suspend request cleanly.
+    if state.set_active(false, now) {
+        inhibitor.apply(false, state.mode);
+        if let Some(t) = tray {
+            t.update(state.tray_view(now));
+        }
+    }
+    power::sleep_computer_async(Duration::from_millis(200));
 }
 
 fn next_wake_interval(state: &AppState, now: Instant) -> Option<Duration> {

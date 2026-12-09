@@ -22,7 +22,8 @@
 * **Polished Dual-State System Tray**:
   * Distinct **Active** (sun) and **Paused** (moon) icons.
   * Left-click to pause or resume instantly without quitting.
-  * Built-in duration presets (*Indefinite*, *30m*, *1h*, *2h*, *4h*) and *Keep Display On* toggle.
+  * Built-in duration presets (*Indefinite*, *30m*, *1h*, *2h*, *4h*, *Custom...*) and *Keep Display On* toggle.
+  * One-click **Turn Display Off** and **Sleep Computer** actions right from the tray menu or CLI.
   * Native notifications (D-Bus on Linux, Win32 tray notifications on Windows) — zero shell-outs to `powershell` or `notify-send`.
 * **Rich CLI & Local IPC**:
   * Query status in plain text or JSON (`keep-awake status --json`) for Waybar, Polybar, and scripts.
@@ -54,6 +55,8 @@ keep-awake toggle
 keep-awake pause
 keep-awake resume
 keep-awake set --for 30m
+keep-awake display-off
+keep-awake sleep
 keep-awake stop
 
 # Stay awake only while a command runs (like caffeinate on every OS)

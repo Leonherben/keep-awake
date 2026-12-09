@@ -18,6 +18,8 @@ pub enum Action {
     Resume,
     SetDuration(Option<Duration>),
     SetMode(InhibitMode),
+    DisplayOff,
+    Sleep,
     Help,
     Version,
 }
@@ -79,6 +81,8 @@ where
             "--toggle" | "toggle" => subcmd = Some("toggle"),
             "--pause" | "pause" => subcmd = Some("pause"),
             "--resume" | "resume" => subcmd = Some("resume"),
+            "--display-off" | "display-off" => subcmd = Some("display-off"),
+            "--sleep" | "sleep" => subcmd = Some("sleep"),
             "--json" => json = true,
             "--tray" => opts.tray = true,
             "-n" | "--no-tray" => opts.tray = false,
@@ -122,6 +126,8 @@ where
         Some("toggle") => Ok(Action::Toggle),
         Some("pause") => Ok(Action::Pause),
         Some("resume") => Ok(Action::Resume),
+        Some("display-off") => Ok(Action::DisplayOff),
+        Some("sleep") => Ok(Action::Sleep),
         Some("set") => {
             if explicit_duration {
                 Ok(Action::SetDuration(opts.duration))
@@ -217,6 +223,8 @@ pub fn help_text() -> &'static str {
         "  keep-awake status [--json]           Query running daemon status\n",
         "  keep-awake toggle | pause | resume   Control active state on running daemon\n",
         "  keep-awake set --for <DURATION>      Update timer on running daemon\n",
+        "  keep-awake display-off               Turn monitor(s) off immediately\n",
+        "  keep-awake sleep                     Release locks and put computer to sleep\n",
         "  keep-awake stop                      Gracefully stop running daemon\n",
         "  keep-awake [OPTIONS] -- <CMD> [...]  Stay awake while <CMD> runs\n\n",
         "OPTIONS:\n",
@@ -268,6 +276,8 @@ mod tests {
         );
         assert_eq!(parse_args(["--stop"]).unwrap(), Action::Stop);
         assert_eq!(parse_args(["toggle"]).unwrap(), Action::Toggle);
+        assert_eq!(parse_args(["display-off"]).unwrap(), Action::DisplayOff);
+        assert_eq!(parse_args(["sleep"]).unwrap(), Action::Sleep);
         assert_eq!(
             parse_args(["-s", "--for=1h30m", "--no-tray"]).unwrap(),
             Action::RunDaemon(DaemonOptions {

@@ -34,6 +34,8 @@ const WM_TRAY_NOTIFY: u32 = WM_APP + 3;
 const ID_TOGGLE: usize = 1001;
 const ID_KEEP_DISPLAY: usize = 1002;
 const ID_QUIT: usize = 1003;
+const ID_DISPLAY_OFF: usize = 1004;
+const ID_SLEEP: usize = 1005;
 const ID_DURATION_CUSTOM: usize = 1099;
 const ID_DURATION_BASE: usize = 1100;
 
@@ -191,6 +193,12 @@ unsafe fn show_context_menu(hwnd: HWND, st: &WindowState) {
         AppendMenuW(menu, display_flag, ID_KEEP_DISPLAY, display_w.as_ptr());
 
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        let display_off_w = to_wide(s.menu_display_off);
+        AppendMenuW(menu, MF_STRING, ID_DISPLAY_OFF, display_off_w.as_ptr());
+        let sleep_w = to_wide(s.menu_sleep);
+        AppendMenuW(menu, MF_STRING, ID_SLEEP, sleep_w.as_ptr());
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         let quit_w = to_wide(s.menu_quit);
         AppendMenuW(menu, MF_STRING, ID_QUIT, quit_w.as_ptr());
 
@@ -258,6 +266,10 @@ unsafe extern "system" fn wnd_proc(
                         InhibitMode::DisplayAndSystem
                     };
                     let _ = st.tx.send(TrayCommand::SetMode(next));
+                } else if id == ID_DISPLAY_OFF {
+                    let _ = st.tx.send(TrayCommand::DisplayOff);
+                } else if id == ID_SLEEP {
+                    let _ = st.tx.send(TrayCommand::Sleep);
                 } else if id == ID_QUIT {
                     let _ = st.tx.send(TrayCommand::Quit);
                 } else if id == ID_DURATION_CUSTOM {

@@ -233,6 +233,22 @@ extern "C" fn on_custom_duration(_this: Id, _cmd: Sel, _sender: Id) {
     }
 }
 
+extern "C" fn on_display_off(_this: Id, _cmd: Sel, _sender: Id) {
+    if let Some(lock) = TRAY_TX.get()
+        && let Ok(tx) = lock.lock()
+    {
+        let _ = tx.send(TrayCommand::DisplayOff);
+    }
+}
+
+extern "C" fn on_sleep(_this: Id, _cmd: Sel, _sender: Id) {
+    if let Some(lock) = TRAY_TX.get()
+        && let Ok(tx) = lock.lock()
+    {
+        let _ = tx.send(TrayCommand::Sleep);
+    }
+}
+
 extern "C" fn on_quit(_this: Id, _cmd: Sel, _sender: Id) {
     if let Some(lock) = TRAY_TX.get()
         && let Ok(tx) = lock.lock()
@@ -398,6 +414,18 @@ where
             on_custom_duration as *const c_void,
             sig.as_ptr(),
         );
+        class_addMethod(
+            target_cls,
+            sel("onDisplayOff:"),
+            on_display_off as *const c_void,
+            sig.as_ptr(),
+        );
+        class_addMethod(
+            target_cls,
+            sel("onSleep:"),
+            on_sleep as *const c_void,
+            sig.as_ptr(),
+        );
         class_addMethod(target_cls, sel("onQuit:"), on_quit as *const c_void, sig.as_ptr());
         class_addMethod(
             target_cls,
@@ -466,6 +494,20 @@ where
 
         let sep2 = shared_app(cls("NSMenuItem"), sel("separatorItem"));
         msg_set_id(menu, sel("addItem:"), sep2);
+
+        let display_off_item = make_menu_item(
+            s.menu_display_off,
+            Some(sel("onDisplayOff:")),
+            delegate,
+            0,
+        );
+        msg_set_id(menu, sel("addItem:"), display_off_item);
+
+        let sleep_item = make_menu_item(s.menu_sleep, Some(sel("onSleep:")), delegate, 0);
+        msg_set_id(menu, sel("addItem:"), sleep_item);
+
+        let sep3 = shared_app(cls("NSMenuItem"), sel("separatorItem"));
+        msg_set_id(menu, sel("addItem:"), sep3);
 
         let quit_item = make_menu_item(s.menu_quit, Some(sel("onQuit:")), delegate, 0);
         msg_set_id(menu, sel("addItem:"), quit_item);

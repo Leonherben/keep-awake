@@ -75,6 +75,8 @@ impl Tray for KeepAwakeTray {
         let tx_dur = self.tx.clone();
         let tx_custom = self.tx.clone();
         let tx_mode = self.tx.clone();
+        let tx_display_off = self.tx.clone();
+        let tx_sleep = self.tx.clone();
         let tx_quit = self.tx.clone();
 
         let toggle_label = if self.view.active {
@@ -150,6 +152,25 @@ impl Tray for KeepAwakeTray {
                         InhibitMode::DisplayAndSystem
                     };
                     let _ = tx_mode.send(TrayCommand::SetMode(next));
+                }),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: s.menu_display_off.into(),
+                icon_name: "preferences-desktop-display".into(),
+                activate: Box::new(move |_| {
+                    let _ = tx_display_off.send(TrayCommand::DisplayOff);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: s.menu_sleep.into(),
+                icon_name: "system-suspend".into(),
+                activate: Box::new(move |_| {
+                    let _ = tx_sleep.send(TrayCommand::Sleep);
                 }),
                 ..Default::default()
             }

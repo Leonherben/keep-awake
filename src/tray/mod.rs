@@ -6,6 +6,8 @@ pub enum TrayCommand {
     Toggle,
     SetDuration(Option<Duration>),
     SetMode(InhibitMode),
+    DisplayOff,
+    Sleep,
     Quit,
 }
 

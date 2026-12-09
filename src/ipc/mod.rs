@@ -20,6 +20,8 @@ pub enum IpcRequest {
     Stop,
     SetDuration(Option<Duration>),
     SetMode(InhibitMode),
+    DisplayOff,
+    Sleep,
 }
 
 impl IpcRequest {
@@ -33,6 +35,8 @@ impl IpcRequest {
             Self::SetDuration(None) => "SET_DURATION inf".into(),
             Self::SetDuration(Some(d)) => format!("SET_DURATION {}", d.as_secs()),
             Self::SetMode(m) => format!("SET_MODE {}", m.as_str()),
+            Self::DisplayOff => "DISPLAY_OFF".into(),
+            Self::Sleep => "SLEEP".into(),
         }
     }
 
@@ -45,6 +49,8 @@ impl IpcRequest {
             Some("PAUSE") => Ok(Self::Pause),
             Some("RESUME") => Ok(Self::Resume),
             Some("STOP") => Ok(Self::Stop),
+            Some("DISPLAY_OFF") => Ok(Self::DisplayOff),
+            Some("SLEEP") => Ok(Self::Sleep),
             Some("SET_DURATION") => match parts.next() {
                 Some("inf") => Ok(Self::SetDuration(None)),
                 Some(secs) => secs
@@ -143,6 +149,8 @@ mod tests {
             IpcRequest::SetDuration(None),
             IpcRequest::SetDuration(Some(Duration::from_secs(3600))),
             IpcRequest::SetMode(InhibitMode::SystemOnly),
+            IpcRequest::DisplayOff,
+            IpcRequest::Sleep,
         ] {
             let wire = req.to_wire();
             assert_eq!(IpcRequest::from_wire(&wire).unwrap(), req);
